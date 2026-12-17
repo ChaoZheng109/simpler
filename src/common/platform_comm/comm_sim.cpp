@@ -48,6 +48,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -280,7 +281,13 @@ extern "C" CommHandle comm_init(int rank, int nranks, void *stream, const char *
     return nullptr;
 }
 
-extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
+extern "C" uint32_t dma_workspace_supported_mask(void) {
+    // Only A2/A3 kernels obtain a Worker workspace through GlobalContext.
+#ifdef SIMPLER_PLATFORM_NAME
+    if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a2a3sim") return uint32_t{1} << DMA_WORKSPACE_SDMA;
+#endif
+    return 0;
+}
 
 extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
     if (!addr_out || !handle_out || count < 0) return -1;
@@ -289,7 +296,7 @@ extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_ou
     *handle_out = nullptr;
 
     constexpr uint32_t kSdmaBit = uint32_t{1} << DMA_WORKSPACE_SDMA;
-    if ((required_mask & ~kSdmaBit) != 0) {
+    if ((required_mask & ~dma_workspace_supported_mask()) != 0) {
         return -1;
     }
     if ((required_mask & kSdmaBit) == 0) {

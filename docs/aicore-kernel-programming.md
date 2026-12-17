@@ -141,8 +141,8 @@ Cleanup checks both orchestration and scheduler error channels, even when an
 earlier orchestration error outranks scheduler error 101/102. The selected
 primary error remains unchanged, including the final nonzero AICPU return and
 caller-stream or captured-model failure; no Host-only success path is used.
-On hardware, an SDMA-provisioned Worker can surface RTS 507018 and refuse
-safe result copy-back even after AICPU reports a completed drain. The original
+On hardware, RTS can report 507018 and block safe result copy-back even
+after AICPU reports a completed drain. The original
 code and drain result remain in device logs; this contract does not promise
 Host code recovery or reuse through that platform failure path.
 
@@ -187,7 +187,7 @@ shared by every incore kernel on the Worker:
 | `get_block_idx(args)` | logical block index in `[0, block_num)` | per-dispatch | `LocalContext.block_idx` |
 | `get_block_num(args)` | total logical blocks for this task | per-dispatch | `LocalContext.block_num` |
 | `get_sub_block_id(args)` | AIV lane in cluster (0 = AIV0, 1 = AIV1) | per-core, init once | `GlobalContext.sub_block_id` |
-| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Worker init (SDMA-enabled) | `GlobalContext.dma_workspace[kind]` |
+| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Owned A2/A3 program Worker init | `GlobalContext.dma_workspace[kind]` |
 | `get_l2_cache_offset(args)` | distance to this device's nocache GM alias, or zero | Worker init | `GlobalContext.l2_cache_offset` |
 
 `sub_block_id` is **only meaningful for AIV kernels in MIX tasks**.
@@ -198,15 +198,19 @@ binary and use `sub_block_id` to pick which half of the work they own
 
 The scheduler initialises `GlobalContext.sub_block_id` once per AIV core at
 startup, based on each core's position in its cluster
-(`scheduler_cold_path.cpp::SchedulerContext::init`). It also copies the
-async-DMA workspace addresses from `KernelArgs` into
-`GlobalContext.dma_workspace`.
-Async-DMA is opt-in per Worker: construct the Worker with `enable_sdma=True`
-and the runtime provisions the SDMA workspace once at init, latches its address
-into `KernelArgs`, and injects it into every run's `GlobalContext`. A Worker
-that does not opt in creates no SDMA streams, and `get_dma_workspace` returns
-`nullptr`. Provisioning fails fast (Worker init raises) on a platform/runtime
-without support for the requested workspace kind. Every event submitted through the workspace must be waited
+(`scheduler_cold_path.cpp::SchedulerContext::init`).
+
+On A2/A3, an owned program Worker initializes one SDMA workspace per device.
+The Host writes its address into `InitArgs.dma_workspace_addr` and the AICPU
+retains it. Both TMR and HBG schedulers copy the resident address into each
+core's `GlobalContext.dma_workspace`. This lets a kernel issue local prefetch
+using `get_dma_workspace(args, DMA_WORKSPACE_SDMA)` without a communication
+domain. For peer SDMA on A2/A3 and A5, request
+[`workspace_engines=("sdma",)`](comm-domain.md#sdma-workspace-and-peer-access)
+on a supported domain. The kernel can then read the workspace descriptor from
+`comm_workspace<CommWorkspaceKind::SDMA>(*ctx)`. A5 uses this domain path.
+
+Every event submitted through the workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion
 mechanism.
 An invalid kind or unprovisioned slot returns `nullptr` and must not be used to

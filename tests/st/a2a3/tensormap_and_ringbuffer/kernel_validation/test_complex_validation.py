@@ -93,9 +93,7 @@ def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeyp
         binary=compiler.compile_orchestration(RUNTIME, str(orch)),
         children=children,
     )
-    worker = Worker(
-        level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]), enable_sdma=(mode == 4)
-    )
+    worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
     try:
         handle = worker.register(callable_)
         args = TaskArgsBuilder(TensorArg("output", torch.zeros(4096, dtype=torch.float32)))

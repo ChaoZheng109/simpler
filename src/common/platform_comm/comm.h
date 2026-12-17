@@ -168,11 +168,11 @@ uint32_t dma_workspace_channel_count(void);
  * engine. A requested workspace is mandatory: success guarantees a non-zero
  * address for every requested bit.
  *
- * Called once at Worker init when the Worker was created with SDMA enabled.
- * The provisioned addresses are stable for the Worker's life; the host copies
- * them onto every run's KernelArgs, and AICPU injects them into GlobalContext
- * (get_dma_workspace) — they are never threaded as user args. On success
- * *handle_out owns the provider resources and must be released with
+ * Called at owned Worker init for the engines returned by dma_workspace_supported_mask().
+ * The Worker releases the provider after its communications close. SDMA domains
+ * copy a borrowed address and size into CommContext. A2/A3 also sends the address
+ * through InitArgs to the resident AICPU and each core's GlobalContext.
+ * On success *handle_out owns the provider resources and must be released with
  * dma_workspace_release(). Bits outside dma_workspace_supported_mask() are
  * rejected, so provisioning fails fast on a platform/runtime without SDMA.
  *
@@ -195,6 +195,12 @@ int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int coun
  * an unconfirmed owner returns the same error without retrying device teardown.
  */
 int dma_workspace_release(void *handle);
+
+/** Consume the onboard Host descriptor after a confirmed reset invalidated all device handles. */
+void dma_workspace_abandon_after_reset(void *handle);
+
+/** Bind the owned program Worker's non-owning SDMA view to an onboard base communicator. */
+void comm_bind_sdma_workspace(CommHandle h, const void *owner);
 
 /**
  * Initialize a communicator for the given rank.

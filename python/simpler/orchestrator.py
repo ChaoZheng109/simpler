@@ -705,7 +705,7 @@ class Orchestrator:
         ``memory_source=AddressSpace.HOST`` creates independent Host windows on
         onboard L3 A2/A3 and A5 TMR. Local device access uses MTE. For A5 peer
         access, request ``workspace_engines=("urma",)``. For A2/A3 peer access,
-        enable SDMA on the Worker and request ``workspace_engines=("sdma",)``.
+        request ``workspace_engines=("sdma",)``.
         L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.
         ``initializer(domain)`` optionally fills all Host rank windows synchronously
         on the L3 CPU after mapping/registration and before this call returns.

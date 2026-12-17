@@ -1380,8 +1380,8 @@ class CommDomainHandle:
     def device_context(self, worker: int, *, workspace_engines=()) -> int:
         """Return a live context requiring the named communication engines.
 
-        Engine selection is immutable for the domain's lifetime. A2/A3 SDMA
-        uses the Worker's workspace with the domain's peer mappings.
+        Engine selection is immutable for the domain's lifetime. SDMA domains
+        use the Worker's workspace with the domain's peer mappings.
         This method records scalar-only context use in the orchestration run.
         """
         self._require_ready()
@@ -1797,7 +1797,6 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     *,
     log_level: int | None = None,
     prewarm_config: CallConfig | None = None,
-    enable_sdma: bool = False,
     collect_across_runs: bool = False,
     workspace_budget_bytes: int = 0,
     manage_workspace: bool = False,
@@ -1829,7 +1828,6 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
         "" if dispatcher_path is None else str(dispatcher_path),
         int(device_id),
         prewarm_config,
-        bool(enable_sdma),
         "" if sim_context_path is None else str(sim_context_path),
         "" if sdma_warmup_path is None else str(sdma_warmup_path),
         bool(collect_across_runs),
@@ -1884,12 +1882,11 @@ class ChipWorker:
         bins: Any,
         log_level: int | None = None,
         prewarm_config: CallConfig | None = None,
-        enable_sdma: bool = False,
+        *,
         collect_across_runs: bool | None = None,
         dfx_session: bool | None = None,
         workspace_budget_bytes: int = 0,
         manage_workspace: bool = False,
-        *,
         disable_pgo: bool = False,
     ):
         """Attach the calling thread to ``device_id``, load the host runtime
@@ -2008,7 +2005,6 @@ class ChipWorker:
                 bins,
                 log_level=log_level,
                 prewarm_config=prewarm_config,
-                enable_sdma=enable_sdma,
                 collect_across_runs=_resolve_collect_across_runs(collect_across_runs, dfx_session),
                 workspace_budget_bytes=workspace_budget_bytes,
                 manage_workspace=manage_workspace,

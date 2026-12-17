@@ -265,7 +265,7 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch, grant):
         shm.unlink()
 
     # Without a measuring parent, zero selects the native bootstrap grant.
-    assert events[0] == ("init", "host.so", "aicpu.so", "aicore.bin", "", 7, None, False, "", "", False, 0, False, 0)
+    assert events[0] == ("init", "host.so", "aicpu.so", "aicore.bin", "", 7, None, "", "", False, 0, False, 0)
     assert events[1][0] == "main_loop"
     assert events[1][2:] == ("a2a3", "tensormap_and_ringbuffer")
     assert events[2] == ("finalize",)

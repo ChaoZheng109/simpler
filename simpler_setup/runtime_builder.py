@@ -566,7 +566,7 @@ class RuntimeBuilder:
         if source.is_file():
             logger.warning(
                 "SDMA warmup ELF not staged at %s though %s carries its source; "
-                "an enable_sdma Worker will pay the cold SDMA control path on its first TPREFETCH_ASYNC",
+                "the Worker will pay the cold SDMA control path on its first TPREFETCH_ASYNC",
                 path,
                 self._arch,
             )

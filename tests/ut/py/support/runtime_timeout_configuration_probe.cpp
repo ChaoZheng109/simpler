@@ -79,7 +79,7 @@ int main() {
         const int expected = arm == 1 ? -4321 : -776;
         auto initialize = [&]() {
             return simpler_init(
-                &runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, 0, nullptr, 0
+                &runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, nullptr, 0
             );
         };
         const int init_rc = initialize();

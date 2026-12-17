@@ -189,11 +189,10 @@ Onboard L3 `tensormap_and_ringbuffer` domains use the same Host-source API.
 As on A5, L2 creates and unlinks its rank's POSIX backing and L3 borrows the CPU
 mapping. Worker teardown reclaims orphan windows in the startup namespace after
 the relevant L2 children or enclosing process group have exited.
-Local reads use MTE. For peer SDMA, initialize the Worker with `enable_sdma=True`
-and request `workspace_engines=("sdma",)` to map the peer windows. The kernel
-gets the source address from `CommContext` and the Worker workspace from
-`get_dma_workspace(args, DMA_WORKSPACE_SDMA)`. CPU access and release use the
-same borrowed views and fences as on A5.
+Local reads use MTE. Request `workspace_engines=("sdma",)` to map peer windows
+and publish the local Worker's SDMA workspace in the domain's `CommContext`.
+The kernel reads the source address from `windowsIn[peer]`. CPU access and
+release use the same borrowed views and fences as on A5.
 
 Both MTE and SDMA require the installed stack to register POSIX mappings.
 The CANN 9.0 [`aclrtHostRegister` documentation](https://www.hiascend.com/doc_center/source/zh/canncommercial/900/API/runtimeapi/aclcppdevg_03_1804.html)
@@ -448,7 +447,7 @@ symmetric window is realized:
 | Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
-| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: Worker-owned SDMA and A3 TMR domain-owned IN_DIE RDMA; a5: domain-selected SDMA/URMA/RDMA. Both onboard builds always compile their RDMA provider; domains explicitly request its resources |
+| Async-DMA workspace | Inert scratch for address injection, no STARS streams | A2/A3 and A5 Workers own SDMA. Domains own their requested URMA (A5) or RDMA (A3 TMR and A5) resources. |
 
 The window is zero-initialized on both backends so scratch/signal protocols see
 a known starting state (matching the historical static-path contract).
@@ -461,23 +460,57 @@ point can erase a signal the owner has not yet waited on, and the owner then
 waits on it forever. The rank skew that opens that window grows with host load,
 so the resulting hang shows up only under a loaded box.
 
-On a2a3, SDMA resources are a Worker-level opt-in. Construct the Worker with `enable_sdma=True` and
-the runtime provisions the SDMA workspace once at init, latches its address into
-the resident `KernelArgs`, and injects it into every run's kernel
-`GlobalContext` (`get_dma_workspace`). A Worker without `enable_sdma` creates no
-SDMA streams and its kernels read a zero workspace address. The platform calls
-`SdmaWorkspaceManager::GetWorkspaceSize`, allocates device memory with
-`aclrtMalloc`, and binds it with `Init(workspaceAddr, workspaceSize)`. Ordinary
-Worker finalize destroys the manager's streams before freeing the allocation;
-fatal device teardown retains both with the abandoned provider.
+### SDMA workspace and peer access
 
-The ISA manager still owns engine resources such as streams and queue bindings;
-it borrows the device workspace allocated by simpler. These are separate
-lifetimes. On A2/A3, the opaque Worker owner records both the manager and the
-original allocation, including when `Init` fails before binding the address.
-On A5, SDMA's manager/allocation belong to the communication handle; URMA and
-RDMA's belong to each domain allocation. A3 IN_DIE RDMA also belongs to each
-domain allocation, independently of Worker SDMA provisioning.
+On A2/A3 and A5, each L2 Worker that owns its onboard program context
+initializes one local SDMA workspace per device. Initialization allocates the
+device memory and binds the PTO-ISA manager and its streams. It needs no
+communication domain, peer addresses or inter-device connection. Borrowed
+contexts do not provision this workspace.
+
+A5 binds the device with `aclrtSetDevice` before the Worker issues the
+ACLNN STARS query. A later communicator reuses that ACL context. Normal
+Worker shutdown releases the device reference once, after all domains and
+the workspace have closed.
+
+- **Local prefetch on A2/A3.** TMR and HBG publish the address through
+  `InitArgs.dma_workspace_addr`. The resident AICPU state supplies each
+  core's `GlobalContext`. A kernel obtains the workspace with
+  `get_dma_workspace(args, DMA_WORKSPACE_SDMA)` and can use
+  `TPREFETCH_ASYNC` without a domain. See the
+  [HBG prefetch example](../examples/a2a3/host_build_graph/prefetch_async_demo/).
+- **Peer SDMA.** Request `workspace_engines=("sdma",)` when allocating a
+  supported L3 domain. Each member maps peer windows and publishes its own
+  Worker's workspace address and size in its local `CommContext`. A kernel
+  reads `comm_workspace<CommWorkspaceKind::SDMA>(*ctx)` and
+  `ctx->windowsIn[peer]`. On A5, use this domain descriptor for SDMA.
+  Local prefetch through `GlobalContext` is supported only on A2/A3.
+
+| L3 domain | Device source | Host source |
+| --------- | ------------- | ----------- |
+| A2/A3 TMR | SDMA | Local MTE or peer SDMA with Host mapping support |
+| A5 TMR and HBG | SDMA | MTE or URMA only |
+
+For local A2/A3 TMR domains, set `l2_transport="mailbox"` on the L3 Worker.
+Standalone A2/A3 TMR Workers default to Direct MPI. Mixed remote and L4
+domains use Device windows without explicit workspace engines. A2/A3
+kernels that access those mapped windows can still obtain the local workspace
+through `get_dma_workspace`.
+
+A domain with no requested engines publishes no SDMA descriptor. Multiple
+SDMA domains on a device borrow the same workspace. Closing one domain
+releases its windows and leaves the workspace available to the others.
+During normal Worker teardown the runtime destroys the manager's streams
+before freeing the allocation. A failed initialization can leave streams
+alive even if no address was published. Such a retained owner cannot serve
+new requests. Fatal teardown avoids cleanup calls on stale device resources.
+
+A2/A3 warms the SDMA control path once during Worker initialization. The
+vector-only `sdma_warmup_kernel.o` visits every channel to avoid cold
+submit-queue publication on the first prefetch. An unavailable warmup ELF
+leaves that cost to the first use. A device launch or synchronization failure
+during warmup fails Worker initialization. A2/A3 simulation uses inert
+16 KiB scratch for address injection and treats prefetch as a no-op.
 
 ### A3 IN_DIE RDMA domains
 
@@ -545,63 +578,15 @@ recovery remain hardware acceptance tasks.
 Initialization rollback and normal teardown check the external `aclrtFree`
 result. When reclamation is unconfirmed, the owner and allocation identity stay
 retained, device addresses are not newly published, and later cleanup reports
-the same failure without retrying device teardown. A2/A3 retains the SDMA manager
-after any failed `Init`: ISA creates streams before binding the workspace, and
-destroying those streams on a faulted device can stall even when the workspace
-address is null. A retained owner is not a usable workspace.
+the same failure without retrying device teardown.
 
-**`enable_sdma` is a defect quarantine, not a capability switch, and it has an
-exit condition.** Selecting an engine already belongs to the kernel, which reads
-whichever addresses were injected; the runtime would otherwise provision every
-engine the platform supports. SDMA is the exception because
-`SdmaWorkspaceManager::Init(workspaceAddr, workspaceSize)` creates 48 CP-process
-STARS streams while binding the external workspace. A usable SDMA workspace
-therefore holds those streams, and a Worker holding them gets a
-single device-reset attempt instead of three after an AICore fault. Defaulting it
-on would therefore put every ordinary Worker in that population, which is exactly
-the regression [the investigation](investigations/2026-07-a2a3-sdma-fault-teardown.md)
-records. The flag disappears once CANN bounds the final CP-process stream release,
-or once pto-isa supports binding a usable workspace without creating the streams.
+### Selecting asynchronous engines on a domain
 
-Provisioning also warms the SDMA control path once, in the same call: a
-vector-only AICore ELF (`sdma_warmup_kernel.o`, staged per arch under
-`build/lib/<arch>/sdma_warmup/`) walks every channel so the first
-`TPREFETCH_ASYNC` of a run does not pay the cold STARS submit-queue publication
-(~92 µs per channel, ~4.4 ms of init for all 48). Either way the Worker comes
-up; the two ways of not having the ELF differ only in what says so. An arch that
-carries no `sdma_warmup_kernel.cpp` builds none by design and reports nothing —
-a5 is that case, so its first `TPREFETCH_ASYNC` still pays the cold path. An arch
-that carries the source but staged no object is a build or staging regression,
-and is warned about twice: by the runtime builder and again at Worker init. A
-warmup whose device launch or sync *fails* is not in this category at all — it
-fails Worker init, because the card it faulted on must not reach the first run.
-
-On a2a3, SDMA uses the Worker-owned workspace for both Device- and Host-source
-domains. Because an SDMA-enabled Worker's 48 STARS
-streams sit in the device fault/sync domain, a fault on that Worker slows its
-teardown; keep SDMA workloads on their own Worker (and, in CI, their own task)
-so ordinary workloads are unaffected — see
-[docs/investigations/2026-07-a2a3-sdma-fault-teardown.md](investigations/2026-07-a2a3-sdma-fault-teardown.md)
-and issue #1425. `enable_sdma` is honored by **both** a2a3 onboard runtimes: the
-PTO-SDMA provider is compiled into every a2a3 onboard `host_runtime.so`, so the
-gate is the platform, not the runtime. Both schedulers copy the resident
-workspace addresses into every core's `GlobalContext`; kernels read them with
-`get_dma_workspace(args, kind)`. Invalid kinds and unprovisioned engines return
-`nullptr`. The HBG [prefetch demo](../examples/a2a3/host_build_graph/prefetch_async_demo/)
-reuses the TMR prefetch kernel to exercise address injection and event completion.
-A2/A3 simulation provisions inert scratch for address-injection tests without creating
-SDMA streams; its prefetch is a no-op. A5 onboard and provider-disabled builds fail Worker
-init fast when `enable_sdma` is set. A5 provisions
-its communication-context SDMA workspace only when a domain explicitly requests it;
-this is separate from
-the Worker-level workspace mechanism controlled by `enable_sdma`.
-
-On a5, SDMA, URMA and RDMA providers are always compiled. Compilation alone creates
-no streams or domain resources. `allocate_domain` and `get_or_allocate_domain`
-create synchronous mapped-window communication by default, without initializing
-any asynchronous provider. `workspace_engines=("sdma",)`, `("urma",)`, or `("rdma",)`
-adds the requested asynchronous resources. An omitted parameter and an empty
-sequence have identical meaning and can reuse the same retained domain.
+`allocate_domain` and `get_or_allocate_domain` create synchronous mappings
+by default. Omitting `workspace_engines` and passing `()` select the same
+configuration and can reuse the same retained domain. `("sdma",)` borrows
+the Worker workspace on supported domains. `("urma",)` and `("rdma",)`
+each request a dedicated domain with its own resources.
 The same parameter also accepts a mapping from engine names to immutable
 `SdmaConfig`, `UrmaConfig` or `RdmaConfig` objects, available from `simpler`:
 
@@ -622,18 +607,16 @@ A name sequence uses default configurations, so `("urma",)` and
 `{"urma": UrmaConfig()}` are equivalent. Mapping values must match their engine
 names. Reusing a retained domain requires both the same engine set and the same
 configuration; changing queue settings requires a new domain.
-The native `comm_alloc_domain_windows` takes the corresponding bitmask and optional
-`CommWorkspaceConfig`;
-zero requests synchronous mappings only. Explicit asynchronous engine selection
-is supported on L3 A5. On L3 A2/A3 Host domains, selecting SDMA enables peer
-mappings for the Worker-owned workspace. Each participating device must report
+The native `comm_alloc_domain_windows` receives the corresponding bitmask
+and optional `CommWorkspaceConfig`. A zero mask requests synchronous mappings
+only. For peer SDMA on L3 A2/A3 Host domains, each device must report
 `ACL_RT_HOST_MEM_MAP_SUPPORTED` for `ACL_RT_HAC_TYPE_SDMA` through
 `aclrtHostMemMapCapabilities`; unsupported or failed queries abort allocation
 through the existing domain rollback path. Host registration or AIV access alone
 does not establish SDMA support. Simulation and L4
 domains support synchronous mappings, with no domain-owned asynchronous engines.
 
-Domain-owned workspace descriptors are stored in `CommContext.workspaces`,
+The domain publishes workspace descriptors in `CommContext.workspaces`,
 indexed by `CommWorkspaceKind::{SDMA, URMA, RDMA}`. Kernels use
 `comm_workspace<CommWorkspaceKind::URMA>(*ctx)` (or the corresponding engine),
 whose template argument is checked at compile time. Host publication rejects
@@ -916,7 +899,7 @@ on global-domain paths. Rebuild/reinstall the complete artifact set after a
 layout or C API change. The global-domain descriptor wire version is a separate
 protocol field and does not establish build compatibility.
 
-SDMA domains reference the shared CommHandle-owned manager. URMA and RDMA managers
+SDMA domains borrow the local Worker workspace. URMA and RDMA managers
 belong to individual dynamic domains. TMR and HBG implement URMA deferred
 completion, and TMR also implements RDMA deferred completion. Domain cleanup
 reclaims the resources of its own domain.
@@ -956,7 +939,7 @@ The workspace coverage is split by platform and execution layer:
 | A5 TMR | HNS_1825 RDMA completion on the selected QP | Pinned v3 workspace, shared CQ lock, wraparound and error CQEs in `test_rdma_completion_scheduler.cpp` |
 | A5 HBG | Retained Device and Host URMA domains, Core CQ observation | Device GET/PUT and row reuse in `tests/st/a5/host_build_graph/urma_device` and `urma_row_reuse`, Host table reuse and CPU updates in `urma_host` |
 | A5 completion scheduler | A task waits for every registered backend condition | Controlled SDMA-first / URMA-first completion and failure in `test_urma_completion_scheduler.cpp` |
-| A2/A3 | Worker-owned SDMA and optional peer mappings for L3 TMR Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |
+| A2/A3 | Worker-owned SDMA and peer mappings for L3 TMR Device and Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |
 | Simulation | Communication windows and zero backend descriptors | Existing domain/window tests; explicit nonempty engine selections are rejected |
 
 A5 URMA requires a dedicated domain. Its Device window exposes only the local
@@ -1124,8 +1107,8 @@ simpler stays framework-free — torch/numpy appear only on the caller's side.
 - `examples/workers/l3/dual_domain_overlap/` — overlapping domains where one
   worker participates in both.
 - `examples/a2a3/tensormap_and_ringbuffer/sdma_async_completion_demo/` — host
-  staging via `copy_to` + cross-rank `SdmaTget`; the SDMA workspace is
-  provisioned by constructing the `Worker` with `enable_sdma=True`.
+  staging via `copy_to` and a cross-rank `SdmaTget` on a domain with
+  `workspace_engines=("sdma",)`.
 
 ### File-handshake retirement on onboard backends
 

@@ -127,13 +127,14 @@ int DeviceRunner::capture_owned_context(int device_id) {
 int DeviceRunner::bind_current_thread(int device_id) {
     if (device_id < 0 || (device_id_ >= 0 && device_id_ != device_id)) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    if (rts_device_ref_ || acl_device_ref_) {
+    if (acl_device_ref_) {
         return owned_context_ != nullptr ? rtCtxSetCurrent(owned_context_) : PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    const int rc = DeviceRunnerBase::bind_current_thread(device_id);
-    if (rc != 0) return rc;
-    rts_device_ref_ = true;
-    return capture_owned_context(device_id);
+    // STARS discovery uses ACLNN at Worker initialization, before a domain
+    // can acquire ACL. Leave device_id_ unset until attach_current_thread
+    // configures this owned device's timeout.
+    std::lock_guard<std::mutex> lock(acl_init_mutex_);
+    return acquire_acl_device(device_id);
 }
 
 std::thread DeviceRunner::create_thread(std::function<void()> fn) {
@@ -188,11 +189,17 @@ int DeviceRunner::ensure_acl_ready(int device_id) {
     // This entry can run before simpler_init, so claim program mode before ACL.
     const int mode_rc = execution_mode_latch().latch(SIMPLER_MODE_PROGRAM);
     if (mode_rc != 0) return mode_rc;
-    if ((rts_device_ref_ || acl_device_ref_) && owned_context_ == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    const int rc = acquire_acl_device(device_id);
+    if (rc == 0 && device_id_ == -1) device_id_ = device_id;
+    return rc;
+}
 
+int DeviceRunner::acquire_acl_device(int device_id) {
+    if (acl_device_ref_) {
+        return owned_context_ != nullptr ? aclrtSetCurrentContext(owned_context_) : PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     const int init_rc = acquire_acl_init_reference();
     if (init_rc != 0) return init_rc;
-    if (acl_device_ref_) return aclrtSetCurrentContext(owned_context_);
 
     const int rc = aclrtSetDevice(device_id);
     if (rc != ACL_SUCCESS) {
@@ -200,7 +207,6 @@ int DeviceRunner::ensure_acl_ready(int device_id) {
         ACL_LOG_ERROR_DETAIL(rc);
         return rc;
     }
-    if (device_id_ == -1) device_id_ = device_id;
     acl_device_ref_ = true;
     return capture_owned_context(device_id);
 }
@@ -1684,8 +1690,7 @@ int DeviceRunner::force_reset_device() {
         // An aborted stream can leave cross-stream waits pending until reset.
         // Try the reset directly once when a retry is available.
         const bool skip_drain = skip_next_fatal_drain_.exchange(false, std::memory_order_acq_rel);
-        if (!skip_drain || dma_workspace_handle_ != nullptr)
-            (void)aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
+        if (!skip_drain) (void)aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
         aclError rc = aclrtResetDeviceForce(device_id_);
         if (rc != ACL_SUCCESS) {
             LOG_ERROR("force_reset_device: aclrtResetDeviceForce(%d) failed: %d", device_id_, static_cast<int>(rc));
@@ -1765,14 +1770,8 @@ int DeviceRunner::finalize_impl() {
         dep_gen_collector_.stop_for_device_failure();
         l0_runs_.stop_for_device_failure();
 
-        // force_reset_device() returns 0 only when its post-reset probe confirms
-        // the card, so a second pass can recover a poison the first pass could not. A
-        // Worker holding CP-process SDMA streams gets a single attempt: there a
-        // non-confirming reset already blocks on the driver's remote-event
-        // timeout, which a retry only multiplies. Read dma_workspace_handle_
-        // before abandon_common_after_device_failure() clears it.
+        // Retry only if the post-reset probe could not confirm a clean generation.
         constexpr int kFatalResetAttempts = 3;
-        const bool sdma_provisioned = dma_workspace_handle_ != nullptr;
         // A kernel-mode context owns neither the device nor its ACL state, so
         // force_reset_device() refuses. Asking anyway would log that refusal
         // once per attempt and then report a reset that "did not confirm
@@ -1783,7 +1782,7 @@ int DeviceRunner::finalize_impl() {
                                                                               [this]() {
                                                                                   return force_reset_device();
                                                                               },
-                                                                              sdma_provisioned ? 1 : kFatalResetAttempts
+                                                                              kFatalResetAttempts
                                                                           ) :
                                                                           0;
         const bool reset_confirmed = owns_device_reset && terminal_reset_confirmed();
@@ -1811,7 +1810,7 @@ int DeviceRunner::finalize_impl() {
         l0_runs_.abandon_after_device_reset();
         int abandon_rc = abandon_common_after_device_failure();
         owned_context_ = nullptr;
-        rts_device_ref_ = acl_device_ref_ = false;
+        acl_device_ref_ = false;
         const int acl_rc = finalize_unbound();
         if (abandon_rc == 0) abandon_rc = acl_rc;
 
@@ -1827,7 +1826,7 @@ int DeviceRunner::finalize_impl() {
     }
 
     int collector_rc = 0;
-    if (!device_sweep_clean_ || rts_device_ref_ || acl_device_ref_) {
+    if (!device_sweep_clean_ || acl_device_ref_) {
         if (owned_context_ != nullptr) {
             const int rc = rtCtxSetCurrent(owned_context_);
             if (rc != 0) {
@@ -1860,8 +1859,6 @@ int DeviceRunner::finalize_impl() {
         device_sweep_clean_ = teardown_proof() == TeardownProof::SweptClean;
     }
 
-    // ACL and RTS each retain a device reference when both paths acquired it.
-    // Clear each obligation only after its release succeeds.
     if (acl_device_ref_) {
         const int rc = aclrtResetDevice(device_id_);
         if (rc != 0) {
@@ -1869,15 +1866,6 @@ int DeviceRunner::finalize_impl() {
             return rc;
         }
         acl_device_ref_ = false;
-        if (!rts_device_ref_) owned_context_ = nullptr;
-    }
-    if (rts_device_ref_) {
-        const int rc = rtDeviceReset(device_id_);
-        if (rc != 0) {
-            LOG_ERROR("rtDeviceReset(%d) failed during finalize: %d", device_id_, rc);
-            return rc;
-        }
-        rts_device_ref_ = false;
         owned_context_ = nullptr;
     }
     const int rc = finalize_unbound();

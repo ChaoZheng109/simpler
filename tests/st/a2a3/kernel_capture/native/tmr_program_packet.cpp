@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 0, nullptr, 0
+            &config, nullptr, 0
         ),
         "program-init"
     );

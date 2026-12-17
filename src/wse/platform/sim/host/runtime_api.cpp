@@ -568,7 +568,7 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle ctx) {
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const CallConfig *prewarm_config, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     // WSE has no AICPU dispatcher. Accept
     // the parameters for ABI parity with the onboard implementation and ignore
@@ -606,7 +606,6 @@ int simpler_init(
     }
 
     runner->set_program_initialized(false);
-    runner->set_dma_workspace_request(enable_sdma != 0);
 
     int rc;
     try {

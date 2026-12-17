@@ -699,6 +699,9 @@ def pytest_configure(config):
         "markers", "device_count(n, aligned=False): request n devices, optionally in one n-aligned contiguous block"
     )
     config.addinivalue_line(
+        "markers", "precompile(prepare): prepare standalone callable artifacts before device allocation"
+    )
+    config.addinivalue_line(
         "markers", "manual(platforms=None): test runs only when --manual is include or only on selected platforms"
     )
     config.addinivalue_line(
@@ -707,26 +710,11 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "sdma: the test exercises PTO-ISA async SDMA. SceneTestCase pytest "
-        "fixtures and standalone runners build its Worker with enable_sdma=True "
-        "unless worker_workspace=False selects a platform-provisioned "
-        "communication-domain workspace. "
-        "On onboard a2a3, worker-global provisioning creates 48 "
-        "device-only STARS streams that sit in the device fault domain, which "
-        "makes a later AICore fault on that device cost minutes instead of "
-        "~0.3 s (#1425). Two consequences follow from the one marker: such a "
-        "test never shares an L2 Worker (the pool key carries the flag) and it "
-        "sorts after every ordinary test. The a2a3 CI runs the SDMA demos and "
-        "the `sdma_fault` case in separate task-submit jobs until #1425 is fixed. "
-        "On sim platforms, "
-        "the workspace is inert scratch and no hardware streams are created.",
+        "sdma: the test exercises PTO-ISA async SDMA. Selects the dedicated a2a3 CI partition.",
     )
     config.addinivalue_line(
         "markers",
-        "sdma_fault: a fault-injection case that provisions SDMA and then faults an "
-        "AICore, so its own teardown is what #1425 charges. The a2a3 CI selects it "
-        "into a one-device task of its own, and both other selections exclude it by "
-        "name -- so it reaches that task whether or not it also carries `sdma`.",
+        "sdma_fault: select a standalone AICore fault in the dedicated one-device a2a3 CI partition.",
     )
     config.addinivalue_line(
         "markers",
@@ -934,13 +922,7 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
     # so they must run before L2 tests pollute the CANN context).
     def sort_key(item):
         level = _item_scene_level(item) or 0
-        # SDMA last, for the same class of reason L3 goes first: provisioning
-        # the workspace leaves 48 STARS streams in the device's fault domain,
-        # so every fault-injection case must have already run on a device that
-        # never provisioned (#1425). Keyed off the marker, not the class, since
-        # the fault-injection tests are plain functions with no _st_level.
-        sdma_last = 1 if item.get_closest_marker("sdma") else 0
-        return (sdma_last, 0 if level >= 3 else 1, item.nodeid)
+        return (0 if level >= 3 else 1, item.nodeid)
 
     items.sort(key=sort_key)
     try:
@@ -1830,24 +1812,15 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
 # op-timeout reaped by STARS, or a kernel-launch failure) poisons the shared
 # ACL/device context: every later test on that worker then fails at
 # ``halResMap`` (rc=62) / ``rtMalloc`` (507899) — one failure cascades into the
-# whole worker's remaining tests. An a2a3 Worker that has attempted an SDMA
-# dispatch has a second, non-error terminal condition for pooling:
-# CANN does not expose a fence proving its remote channels fully retired, so it
-# must be closed/reset before an ordinary or fault-injection class can reuse the
-# physical device. The Worker records actual SDMA dispatch attempts; merely
-# registering an unused SDMA callable does not rotate the pool.
+# whole worker's remaining tests.
 #
-# The driver-side guard (``DeviceRunner::run`` fail-fast on
-# ``device_unusable_``) keeps that cascade from wedging. Fatal onboard teardown
-# force-resets the exclusively allocated card with ``aclrtResetDeviceForce``
-# and probes the new device generation before confirming recovery. A successful
-# reset lets the next Worker initialize in the same process; an unconfirmed
-# reset or failed rebuild marks the runtime in ``_l2_poisoned`` and falls back
-# to a fresh-process retry. For runtime failures, the hook below preserves the
-# setup/call exception text and the ``st_worker`` finalizer uses the retirement
-# classifier below to decide whether the pooled Worker can be reused. Exception
-# wording is therefore part of that decision input, not merely diagnostic.
-# Golden mismatches and ordinary assertions leave a non-SDMA Worker reusable.
+# The pool retires a Worker after a terminal device error. Fatal teardown
+# resets and probes the card, but a successful reset alone does not release
+# the execution reservation for a new Worker in this process. If teardown or
+# reinitialization fails, mark the runtime in ``_l2_poisoned`` and retry skipped
+# classes in a fresh process. The retirement classifier uses the exception
+# text recorded by the hook below. Golden mismatches and ordinary assertions
+# leave the Worker reusable.
 # ---------------------------------------------------------------------------
 
 # Plain attribute name on the test item — NOT pytest.StashKey()/item.stash,
@@ -2024,17 +1997,10 @@ def _register_l2_pool_recycle(request, pool, key, poisoned_runtimes):
     test and a non-terminal failure (golden mismatch, assertion) keep the Worker
     pooled.
 
-    NOTE: an AICore op-timeout poisons the device context. `DeviceRunner::
-    finalize()` force-resets the card (`aclrtResetDeviceForce`, per-card safe
-    under the exclusive task-submit lock), so the rebuilt Worker.init normally
-    lands on a clean card and the next test runs. Force-reset fires when
-    `device_unusable_` was set by the runner's launch/sync error paths. If the
-    rebuild still fails (for example rtStreamCreate returns 507899),
-    and the st_worker L2 branch falls back to skipping the rest of the runtime
-    (see _l2_poisoned). The dispatcher re-runs those poison-skipped classes in a
-    fresh subprocess (= clean card) so they keep coverage — see
-    _register_l2_poison_skip / issue #1110. Either way one device error stops
-    cascading into a worker-wide storm of confusing 507899 failures."""
+    If retirement fails, mark this runtime poisoned so the dispatcher can
+    run the remaining classes in a fresh subprocess (see _register_l2_poison_skip
+    and issue #1110).
+    """
 
     def _recycle():
         worker = pool.get(key)
@@ -2314,9 +2280,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
     level = cls._st_level
     runtime = cls._st_runtime
-    from simpler_setup.scene_test import _class_wants_sdma  # noqa: PLC0415
-
-    wants_sdma = _class_wants_sdma(cls)
 
     if level == 2:
         # A prior test on this runtime poisoned the device and the rebuild below
@@ -2340,15 +2303,9 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # st_device_ids) that also draw from it; retaining the id would drain
         # the pool and break any non-st_worker test that runs afterward on the
         # same xdist worker.
-        # The SDMA capability is part of the Worker's identity, not a per-run
-        # option: an enable_sdma Worker holds 48 STARS streams for its whole
-        # life, so it must never be handed to a test that did not ask for them,
-        # nor a plain Worker to one that did. It therefore takes a slot in the
-        # pool key and gates reuse. Ordering puts every sdma test after the
-        # rest, so the swap happens once, at the end.
-        for (rt, dev_id, pooled_sdma), existing in _l2_worker_pool.items():
-            if rt == runtime and pooled_sdma == wants_sdma:
-                _register_l2_pool_recycle(request, _l2_worker_pool, (rt, dev_id, pooled_sdma), _l2_poisoned)
+        for (rt, dev_id), existing in _l2_worker_pool.items():
+            if rt == runtime:
+                _register_l2_pool_recycle(request, _l2_worker_pool, (rt, dev_id), _l2_poisoned)
                 yield existing
                 return
 
@@ -2357,7 +2314,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
             pytest.fail(f"no devices available in --device pool (requested 1, pool has {len(device_pool._available)})")
         dev_id = ids[0]
         device_pool.release(ids)
-        key = (runtime, dev_id, wants_sdma)
+        key = (runtime, dev_id)
 
         # A dedicated scene fixture can have used the same physical device.
         # Both fixture paths retire through the pool's existing close authority.
@@ -2365,13 +2322,10 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
         from simpler.worker import Worker  # noqa: PLC0415
 
-        w = Worker(level=2, device_id=dev_id, platform=st_platform, runtime=runtime, enable_sdma=wants_sdma)
+        w = Worker(level=2, device_id=dev_id, platform=st_platform, runtime=runtime)
         w._st_device_id = dev_id
-        # First rebuild after a poison-and-heal lands here. On arches where the
-        # device re-inits cleanly this just works; on a5 the op-timeout poison
-        # survives close()+reset, so Worker.init raises a device-runtime error —
-        # mark the runtime poisoned and skip (this test and every later one for
-        # the runtime) instead of surfacing a raw 507899 setup ERROR.
+        # A runtime failure during initialization can mean the previous Worker
+        # still owns the device. Skip this runtime for the rest of the process.
         try:
             w.init()
         except RuntimeError as e:
@@ -2418,7 +2372,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
                 num_sub_workers=max_subs,
                 platform=st_platform,
                 runtime=runtime,
-                enable_sdma=wants_sdma,
                 collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
             )
             cleanup.callback(w.close)

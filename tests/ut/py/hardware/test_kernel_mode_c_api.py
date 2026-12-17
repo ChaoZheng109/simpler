@@ -354,7 +354,7 @@ def _load(arch: str, variant: str, runtime: str) -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
-        ctypes.POINTER(CallConfig), ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64,
+        ctypes.POINTER(CallConfig), ctypes.c_void_p, ctypes.c_uint64,
     ]  # fmt: skip
     lib.simpler_init.restype = ctypes.c_int
     return lib
@@ -790,7 +790,6 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
                 dispatcher,
                 len(dispatcher),
                 ctypes.byref(config),
-                0,
                 None,
                 0,
             )  # fmt: skip
@@ -871,7 +870,7 @@ def test_auto_registration_rejects_failed_program_init(arch):
         # TMR rejects a non-power-of-two task window after device attachment.
         config = CallConfig()
         config.runtime_env[0] = 3
-        assert lib.simpler_init(ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(config), 0, None, 0) != 0
+        assert lib.simpler_init(ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(config), None, 0) != 0
         committed = lib.committed_device_memory_ctx(ctx)
         for _ in range(2):
             out = ctypes.c_int32(99)
@@ -885,7 +884,7 @@ def test_auto_registration_rejects_failed_program_init(arch):
         base = _PROJECT_ROOT / "build" / "lib" / arch / "sim" / runtime
         aicpu = (base / "libaicpu_kernel.so").read_bytes()
         aicore = (base / "libaicore_kernel.so").read_bytes()
-        init_args = (ctx, 0, aicpu, len(aicpu), aicore, len(aicore), None, 0, None, 0, None, 0)
+        init_args = (ctx, 0, aicpu, len(aicpu), aicore, len(aicore), None, 0, None, None, 0)
         image = _prepared_callable_image(arch + "sim", runtime)
         for _ in range(2):
             assert lib.simpler_init(*init_args) == 0
@@ -1158,7 +1157,7 @@ def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finali
         )
 
         def init_program():
-            return lib.simpler_init(*common, 0, None, 0)
+            return lib.simpler_init(*common, None, 0)
 
         def init_kernel():
             return lib.simpler_kernel_mode_init(*common, 77)
@@ -1379,7 +1378,6 @@ def _run_program_callable_release(arch, runtime, device):
         dispatcher,
         len(dispatcher),
         ctypes.byref(config),
-        0,
         None,
         0,
     )
@@ -1512,7 +1510,6 @@ def _run_program_loader_unload(arch, runtime, device):
         dispatcher,
         len(dispatcher),
         ctypes.byref(config),
-        0,
         None,
         0,
     )
@@ -1567,7 +1564,6 @@ def _run_program_loader_double_failure(arch, runtime, device, use_acl):
         dispatcher,
         len(dispatcher),
         ctypes.byref(config),
-        0,
         None,
         0,
     )

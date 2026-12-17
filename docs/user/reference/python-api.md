@@ -42,7 +42,6 @@ The recognized placement and configuration keys are:
 | `subworker_ips` | L3, L4 on A2/A3 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
-| `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
@@ -151,13 +150,22 @@ uses the local transport by default. To select Direct MPI, construct it with
 | `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
+Each onboard L2 program Worker that owns its context initializes a local SDMA
+workspace on its device. A2/A3 prefetch needs no communication domain.
+For peer SDMA, pass `workspace_engines=("sdma",)` when allocating a
+[supported L3 domain](../../comm-domain.md#sdma-workspace-and-peer-access).
+The domain maps the peer windows and borrows the local workspace.
+For a local A2/A3 `tensormap_and_ringbuffer` domain, choose
+`l2_transport="mailbox"` on the L3 Worker.
+In `ChipWorker.init()`, pass options after `prewarm_config` by keyword.
+
 ### Borrowed device context and caller ordering
 
 For direct onboard L2, `worker.init(borrowed_context_generation=token)` borrows
 an already-current RTS context. `token` is a nonzero uint64 supplied by the caller,
 which must keep that context alive and use a new token for a new context generation.
-It is not a reset detector or an allocation-ownership certificate. Simulator and
-SDMA options are rejected for borrowed initialization.
+It is not a reset detector or an allocation-ownership certificate. Borrowed
+initialization requires onboard execution and does not provision an SDMA workspace.
 
 Both onboard ownership policies install the same internal workspace accounting.
 `workspace_budget_bytes` optionally limits HOST argument staging (the retained

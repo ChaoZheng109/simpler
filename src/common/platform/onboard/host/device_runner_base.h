@@ -1114,24 +1114,10 @@ public:
         dispatcher_so_binary_ = std::move(dispatcher_so_binary);
     }
 
-    /**
-     * Record this Worker's async-DMA request. Called by simpler_init before its
-     * `ensure_device_initialized()`, which is where the request is acted on —
-     * the workspace has to exist before the one-shot `simpler_aicpu_init` launch
-     * that publishes its addresses.
-     *
-     * `enable_sdma` opts into the SDMA workspace; every other engine
-     * `dma_workspace_supported_mask()` names is provisioned regardless. SDMA is
-     * declinable because its workspace cannot be obtained without also creating
-     * 48 CP-process STARS streams, which halves this Worker's post-fault reset
-     * budget. Opting in where SDMA is unsupported fails device init.
-     *
-     * `sdma_warmup_binary` is the vector-only ELF that walks the SDMA control
-     * path once per channel once the workspace is live. An empty buffer only
-     * costs first-call latency.
-     */
-    void set_dma_workspace_request(bool enable_sdma, std::vector<uint8_t> sdma_warmup_binary) {
-        sdma_requested_ = enable_sdma;
+    const void *dma_workspace_owner() const { return dma_workspace_failed_ ? nullptr : dma_workspace_handle_; }
+
+    // An empty ELF leaves the cold start to the first TPREFETCH_ASYNC.
+    void set_sdma_warmup_binary(std::vector<uint8_t> sdma_warmup_binary) {
         sdma_warmup_binary_ = std::move(sdma_warmup_binary);
     }
 
@@ -2394,13 +2380,8 @@ protected:
     int ensure_aicpu_initialized(rtStream_t control_stream);
 
     /**
-     * Provision the async-DMA workspaces this Worker asked for (see
-     * `set_dma_workspace_request`) and record their device addresses in
-     * `dma_workspace_addr_`, ready for `ensure_aicpu_initialized()` to
-     * publish. Idempotent: a runner that already holds a provider handle, and
-     * one whose request declined the only declinable engine on a device that
-     * supports nothing else, both no-op. The handle is released by
-     * `finalize_common()`, including on a later step's failure.
+     * Provision supported Worker workspaces once before AICPU init publishes
+     * their addresses. finalize_common() releases the owner on normal close.
      *
      * @return 0 on success, negative on unsupported/failed provisioning.
      */
@@ -2994,21 +2975,14 @@ protected:
     bool calendar_pgo_disabled_{false};
     uint64_t next_callable_generation_{1};
     // Opaque provider handle from dma_workspace_provision(), owned for the
-    // Worker's life and released by finalize_common(). Null unless the Worker
-    // was created with SDMA enabled; failed provisioning can retain an owner
+    // Worker's life and released by finalize_common(). Failed provisioning can retain an owner
     // without publishing any usable workspace address.
     void *dma_workspace_handle_{nullptr};
     bool dma_workspace_failed_{false};
     // Provisioned async-DMA workspace device addresses, indexed by
-    // DmaWorkspaceKind. Published into InitArgs by ensure_aicpu_initialized()
-    // so the resident AICPU SO latches them into g_dma_workspace_addr; the
-    // scheduler prefills each core's GlobalContext from there. All-zero until a
-    // Worker opts into SDMA via set_dma_workspace_request().
+    // DmaWorkspaceKind. A2/A3 also publishes these through InitArgs.
     uint64_t dma_workspace_addr_[DMA_WORKSPACE_KIND_COUNT]{};
-    // This Worker's async-DMA request, recorded by set_dma_workspace_request()
-    // before device bring-up. `sdma_warmup_binary_` is released once
-    // ensure_dma_workspace_warmed() has consumed it.
-    bool sdma_requested_{false};
+    // The optional warmup ELF is released after the first successful warmup.
     bool sdma_warmed_{false};
     std::vector<uint8_t> sdma_warmup_binary_;
     std::unordered_set<int32_t> aicpu_seen_callable_ids_;

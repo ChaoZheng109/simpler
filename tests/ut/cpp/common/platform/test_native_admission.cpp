@@ -3052,8 +3052,7 @@ TEST_F(NativeAdmissionTest, RoundedTimeoutContinuesAndPreservesStreamCreationFai
     control().fail_stream_create = 1;
     const uint8_t binary[] = {1};
     EXPECT_EQ(
-        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, 0, nullptr, 0),
-        -4242
+        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, nullptr, 0), -4242
     );
     EXPECT_EQ(control().stream_create_calls, 1u);
     EXPECT_EQ(control().op_timeout_calls, 1u);
@@ -3071,7 +3070,7 @@ TEST_F(NativeAdmissionTest, RoundedTimeoutContinuesAndPreservesStreamCreationFai
     EXPECT_EQ(control().stream_create_calls, 1u);
     EXPECT_EQ(control().op_timeout_calls, 1u);
     EXPECT_EQ(
-        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, 0, nullptr, 0),
+        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, nullptr, 0),
         PTO_RUNTIME_ERR_INVALID_STATE
     );
     EXPECT_EQ(control().op_timeout_calls, 1u);
@@ -3084,8 +3083,7 @@ TEST_F(NativeAdmissionTest, OperatorTimeoutSetterFailureIsPreservedBeforeStreams
     control().fail_stream_create = 1;
     const uint8_t binary[] = {1};
     EXPECT_EQ(
-        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, 0, nullptr, 0),
-        -4243
+        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, nullptr, 0), -4243
     );
     EXPECT_EQ(control().stream_create_calls, 0u);
     EXPECT_EQ(runner.device_id(), 0);
@@ -3226,8 +3224,7 @@ TEST_F(NativeAdmissionTest, AutomaticRegistrationDoesNotRetryFailedProgramInitia
     const uint8_t binary[] = {0x01};
     control().fail_stream_create = 1;
     ASSERT_EQ(
-        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, 0, nullptr, 0),
-        -4242
+        simpler_init(&runner, 0, binary, sizeof(binary), binary, sizeof(binary), nullptr, 0, nullptr, nullptr, 0), -4242
     );
     ASSERT_EQ(control().stream_create_calls, 1u);
     ASSERT_EQ(runner.device_id(), 0);
@@ -6282,7 +6279,7 @@ TEST_F(NativeAdmissionTest, ProgramReservesSharedStateButNeverAnExternalDescript
     ColdKernelRunner runner;
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
-    ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
+    ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, nullptr, 0), 0);
     EXPECT_EQ(runner.result_storage().args.runtime_upload_source, nullptr);
     EXPECT_EQ(control().host_allocations, 0u);
     Attempt attempt(runner, 0, 10101);
@@ -6325,7 +6322,7 @@ TEST_F(NativeAdmissionTest, ProgramEntryCountsComeFromBindingNotRegisteredSignat
         );
         control().loader_start_rc = 0;
         const uint8_t binary = 1;
-        ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
+        ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, nullptr, 0), 0);
         Attempt attempt(runner, 0, 10102);
         if (!with_tensor) attempt.args.clear();
         const int scalars = with_tensor ? 10 : 14;
@@ -7277,7 +7274,7 @@ TEST_F(NativeAdmissionTest, ProgramInitializationKeepsContextControlDiscoveryLaz
     install_topology_reply();
     const uint8_t binary = 1;
     control().loader_start_rc = 0;
-    ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
+    ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, nullptr, 0), 0);
     EXPECT_EQ(runner.prepare_arch_calls, 0u);
     EXPECT_EQ(control().ctrl_query_calls, 0u);
     EXPECT_EQ(control().topology_query_calls, 0u);

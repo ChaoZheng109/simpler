@@ -880,16 +880,8 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
  *      bring-up performs, so provisioning is ordered before it rather than
  *      re-latching afterwards.
  *
- *      Every engine the platform supports is provisioned except SDMA, which is
- *      provisioned only when `enable_sdma` is non-zero. SDMA is the one engine
- *      a caller can decline, and the parameter is a flag rather than an engine
- *      set for that reason: its workspace cannot be obtained without also
- *      creating 48 CP-process STARS streams, and a Worker holding those gets a
- *      single device-reset attempt after an AICore fault instead of three, so
- *      defaulting it on would put every Worker in that population.
- *      `enable_sdma` on a platform/runtime without SDMA support fails init, so
- *      a Worker opting in on sim / a5 / hbg fails fast rather than reaching its
- *      first run reading a zero workspace address.
+ *      The platform provisions its Worker-owned DMA engines before AICPU
+ *      init publishes their addresses. Domain-owned engines are separate.
  *
  *      `sdma_warmup_binary` / `sdma_warmup_size` carry the vector-only ELF that
  *      walks the SDMA control path once per channel against the workspace just
@@ -913,7 +905,7 @@ int copy_from_device_ctx(DeviceContextHandle ctx, void *host_ptr, const void *de
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const CallConfig *prewarm_config, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 );
 
 /**

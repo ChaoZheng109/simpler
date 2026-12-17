@@ -25,23 +25,10 @@
  * Shared by host (provisioning + InitArgs) and device (scheduler + kernels),
  * so it carries no dependencies beyond the enum itself.
  *
- * A Worker provisions an engine only when it both requested that engine and the
- * device supports it (dma_workspace_supported_mask()), so an unrequested or
- * unsupported kind stays 0. SDMA is the only engine anyone declines today, and
- * the only one worth declining: provisioning it is inseparable from holding 48
- * CP-process STARS streams whose post-fault release CANN bounds neither with a
- * completion fence nor with a portable timeout — see
- * docs/investigations/2026-07-a2a3-sdma-fault-teardown.md. A Worker declines it
- * by leaving `enable_sdma` off, which is the default.
- *
- * Current support matrix: the a2a3 onboard PTO-SDMA provider is compiled into
- * every a2a3 onboard host_runtime, so both runtimes there provision SDMA on
- * request — the gate is the platform, not the runtime. Both schedulers copy the
- * provisioned addresses into every core's GlobalContext for get_dma_workspace.
- * The URMA slot is not provisioned by this Worker-level interface.
- * A2/A3 simulation provisions inert scratch for the same address-injection contract;
- * it creates no SDMA streams and does not model prefetch performance. A5 onboard and
- * builds without the a2a3 PTO-SDMA provider reject Worker-level SDMA requests.
+ * Owned Workers provision the engines returned by dma_workspace_supported_mask()
+ * at init. A2/A3 onboard publishes SDMA for both runtimes. A2/A3 simulation publishes
+ * inert scratch so kernels can exercise the same address lookup. A5 onboard
+ * exposes the Worker workspace to communication domains only.
  */
 
 #ifndef PLATFORM_COMMON_DMA_WORKSPACE_H_

@@ -285,7 +285,7 @@ ChipWorker::~ChipWorker() {
 
 void ChipWorker::init(
     const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
-    const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
+    const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t slot_directory_size,
     std::optional<uint64_t> borrowed_context_generation, bool disable_pgo
@@ -305,7 +305,7 @@ void ChipWorker::init(
     if (borrowed_context_generation.has_value()) {
         if (*borrowed_context_generation == 0)
             throw std::invalid_argument("borrowed context generation must be nonzero");
-        if (enable_sdma || !sim_context_path.empty() || !sdma_warmup_path.empty()) {
+        if (!sim_context_path.empty() || !sdma_warmup_path.empty()) {
             throw std::invalid_argument("borrowed initialization does not support SDMA or simulator options");
         }
     }
@@ -475,7 +475,7 @@ void ChipWorker::init(
         create_comm_stream_fn_ = module->required<CreateCommStreamFn>("create_comm_stream_ctx");
         destroy_comm_stream_fn_ = module->required<DestroyCommStreamFn>("destroy_comm_stream_ctx");
         comm_init_fn_ = module->required<CommInitFn>("comm_init");
-        bind_urma_comm_fn_ = module->optional<BindUrmaCommFn>("bind_urma_comm_ctx");
+        bind_worker_comm_fn_ = module->optional<BindWorkerCommFn>("bind_worker_comm_ctx");
         comm_alloc_windows_fn_ = module->required<CommAllocWindowsFn>("comm_alloc_windows");
         comm_get_local_window_base_fn_ = module->required<CommGetLocalWindowBaseFn>("comm_get_local_window_base");
         comm_get_window_size_fn_ = module->required<CommGetWindowSizeFn>("comm_get_window_size");
@@ -634,7 +634,7 @@ void ChipWorker::init(
     // Cold-path init attaches an owned device or adopts the caller's current
     // RTS context. Both paths retain executor binaries on the runner; later
     // operations attach or validate their calling thread against that binding.
-    // Only owned init provisions the optional SDMA workspaces and log level.
+    // Only owned init provisions the platform DMA workspaces and log level.
     //
     // read_binary_file may throw — defer the dlsym/dlclose rollback to the
     // catch block so the buffers and any partially-resolved handle are torn
@@ -664,11 +664,9 @@ void ChipWorker::init(
         // The warmup ELF rides simpler_init because it warms the workspace that
         // init provisions. Absent on arches that build no such ELF and on tests
         // driving _ChipWorker.init directly; the platform then skips the warmup
-        // and the first TPREFETCH_ASYNC pays the cold control path instead. Read
-        // only when the Worker opted in, so a stale path on a non-SDMA Worker is
-        // never touched.
+        // and the first TPREFETCH_ASYNC pays the cold control path instead.
         std::vector<uint8_t> warmup_bytes;
-        if (enable_sdma && !sdma_warmup_path.empty()) {
+        if (!sdma_warmup_path.empty()) {
             warmup_bytes = read_binary_file(sdma_warmup_path);
         }
         const uint8_t *warmup_ptr = warmup_bytes.empty() ? nullptr : warmup_bytes.data();
@@ -733,8 +731,8 @@ void ChipWorker::init(
             program_init_attempted = !simulated;
             init_rc = simpler_init_fn_(
                 device_ctx_, device_id, aicpu_bytes.data(), aicpu_bytes.size(), aicore_bytes.data(),
-                aicore_bytes.size(), dispatcher_ptr, dispatcher_bytes.size(), prewarm_config, enable_sdma ? 1 : 0,
-                warmup_ptr, warmup_bytes.size()
+                aicore_bytes.size(), dispatcher_ptr, dispatcher_bytes.size(), prewarm_config, warmup_ptr,
+                warmup_bytes.size()
             );
         }
         if (init_rc != 0) {
@@ -797,7 +795,6 @@ void ChipWorker::init(
     // of a runtime this worker is not bound to.
     pipeline_contract_ = resolved_contract;
     native_runs_closing_ = false;
-    worker_sdma_enabled_ = enable_sdma;
     initialized_ = true;
 
     run_lane_ = std::make_unique<ChipRunLane>(*this);
@@ -1085,7 +1082,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     create_comm_stream_fn_ = nullptr;
     destroy_comm_stream_fn_ = nullptr;
     comm_init_fn_ = nullptr;
-    bind_urma_comm_fn_ = nullptr;
+    bind_worker_comm_fn_ = nullptr;
     comm_alloc_windows_fn_ = nullptr;
     comm_get_local_window_base_fn_ = nullptr;
     comm_get_window_size_fn_ = nullptr;
@@ -2601,7 +2598,7 @@ uint64_t ChipWorker::create_base_comm(int rank, int nranks, const std::string &r
         if (destroy_comm_stream_best_effort(stream, &rc) != 0) retain_unconfirmed_comm_stream(stream);
         throw std::runtime_error("comm_init: duplicate comm handle");
     }
-    if (bind_urma_comm_fn_) bind_urma_comm_fn_(device_ctx_, handle);
+    if (bind_worker_comm_fn_) bind_worker_comm_fn_(device_ctx_, handle);
     base_comm_handle_ = reinterpret_cast<uint64_t>(handle);
     return base_comm_handle_;
 }
@@ -3035,10 +3032,6 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     size_t actual_window_size = 0;
     if (!host_shm_name.empty() && comm_alloc_host_domain_windows_fn_ == nullptr) {
         throw std::runtime_error("Host-source communication domains are not supported by this runtime");
-    }
-    constexpr uint32_t kSdmaWorkspace = comm_workspace_bit(CommWorkspaceKind::SDMA);
-    if (!host_shm_name.empty() && (workspace_mask & kSdmaWorkspace) != 0 && !worker_sdma_enabled_) {
-        throw std::runtime_error("Host-domain SDMA requires an SDMA-enabled Worker");
     }
     const int rc =
         host_shm_name.empty() ?
